@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Show live CPU or GPU temperature on the Gamepower Heatsync V2 GPU holder screen (Linux).
+
+The holder's screen is a USB HID device 5131:2007 (lsusb often mislabels it as an
+"MSR-101U Mini HID magnetic card reader"). It speaks the "HT / Vevor" dialect:
+a 64-byte output report `00 01 02` + 33 value bytes. See ARCHITECTURE.md.
+
+No dependencies beyond Python 3.8+: sensors come from sysfs (hwmon) or `nvidia-smi`,
+the device is written through /dev/hidraw*.
+"""
+import argparse
+import glob
+import os
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime
+
+__version__ = "1.0.0"
+
+VID, PID = 0x5131, 0x2007
+SAMPLE = 0.2      # the panel only stays lit for a fraction of a second after each frame:
+                  # 5 frames/s looks steady, 2/s visibly blinks (tested on the hardware)
+MIN_GAP = 2.0     # change the shown number at most every 2 s
+WINDOW_S = 3.0    # average this many seconds of readings (CPU temps spike within milliseconds)
+DEADBAND = 0.8    # only move the shown number when the average is >= 0.8 °C away from it
+
+
+# ---------------------------------------------------------------- device
+
+def find_hidraw():
+    """Return /dev/hidrawN of the first 5131:2007 device, or None."""
+    want = "HID_ID=0003:%08X:%08X" % (VID, PID)
+    for node in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+        try:
+            with open(node + "/device/uevent") as f:
+                if want in f.read():
+                    return "/dev/" + os.path.basename(node)
+        except OSError:
+            pass
+    return None
+
+
+def b(x):
+    return max(0, min(255, int(x)))
+
+
+def frame(slot_temp, cpu_load=0, cpu_mhz=0, gpu_temp=0, gpu_load=0, gpu_w=0, gpu_mhz=0,
+          fan_rpm=0, ram_pct=0, now=None):
+    """Build the 65-byte hidraw write (report id 0 + 64-byte payload).
+
+    The Heatsync V2 panel only displays value byte 0 (the "CPU" slot). The other fields
+    follow the HT/Vevor layout so other screens of the same family keep working.
+    The seconds byte is left at 0 so identical readings produce identical frames.
+    """
+    n = now or datetime.now()
+    v = [0] * 33
+    v[0], v[1], v[2], v[3] = b(slot_temp), b((slot_temp % 1) * 100), 0, b(cpu_load)
+    v[6], v[7] = b(int(cpu_mhz) // 100), b(int(cpu_mhz) % 100)
+    v[10], v[11], v[12], v[13] = b(gpu_temp), b((gpu_temp % 1) * 100), 0, b(gpu_load)
+    v[14], v[15], v[32] = b(int(gpu_w) % 100), b((gpu_w % 1) * 100), b(int(gpu_w) // 100)
+    v[16], v[17] = b(int(gpu_mhz) // 100), b(int(gpu_mhz) % 100)
+    v[18], v[19] = b(int(fan_rpm) // 100), b(int(fan_rpm) % 100)
+    v[22], v[23], v[24], v[25] = n.year // 100, n.year % 100, n.month, n.day
+    v[26], v[27], v[28], v[29] = n.hour, n.minute, 0, (n.weekday() + 1) % 7
+    v[30] = b(ram_pct)
+    return bytes([0x00, 0x00, 0x01, 0x02] + v + [0] * 28)
+
+
+# ---------------------------------------------------------------- sensors
+
+def rd(path, div=1.0, default=0.0):
+    try:
+        with open(path) as f:
+            return int(f.read().strip()) / div
+    except (OSError, ValueError):
+        return default
+
+
+def hwmons(name):
+    out = []
+    for h in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        try:
+            with open(h + "/name") as f:
+                if f.read().strip() == name:
+                    out.append(h)
+        except OSError:
+            pass
+    return out
+
+
+def temp_by_label(h, labels):
+    """First temp*_input of hwmon h whose label is in labels (in that order), in °C."""
+    if not h:
+        return None
+    found = {}
+    for lab in glob.glob(h + "/temp*_label"):
+        try:
+            with open(lab) as f:
+                found[f.read().strip()] = lab.replace("_label", "_input")
+        except OSError:
+            pass
+    for want in labels:
+        if want in found:
+            return rd(found[want], 1000.0, None)
+    return rd(h + "/temp1_input", 1000.0, None)
+
+
+class CpuSensor:
+    """AMD k10temp (Tctl/Tdie) or Intel coretemp (Package id 0)."""
+
+    def __init__(self):
+        self.prev = None
+
+    def temp(self):
+        for h in hwmons("k10temp"):
+            t = temp_by_label(h, ["Tctl", "Tdie"])
+            if t is not None:
+                return t
+        for h in hwmons("coretemp"):
+            t = temp_by_label(h, ["Package id 0"])
+            if t is not None:
+                return t
+        for h in hwmons("zenpower"):
+            t = temp_by_label(h, ["Tdie", "Tctl"])
+            if t is not None:
+                return t
+        return 0.0
+
+    def load(self):
+        with open("/proc/stat") as f:
+            v = [int(x) for x in f.readline().split()[1:]]
+        idle, total = v[3] + v[4], sum(v)
+        pct = 0.0
+        if self.prev:
+            dt, di = total - self.prev[0], idle - self.prev[1]
+            pct = 100.0 * (dt - di) / dt if dt > 0 else 0.0
+        self.prev = (total, idle)
+        return max(0.0, min(100.0, pct))
+
+    @staticmethod
+    def mhz():
+        vals = [rd(p, 1000.0) for p in glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq")]
+        return max(vals) if vals else 0.0
+
+
+class GpuSensor:
+    """amdgpu via hwmon (picks the discrete card), else NVIDIA via nvidia-smi."""
+
+    def __init__(self, pci=None, label="edge"):
+        self.pci, self.label = pci, label
+        self.nvidia = shutil.which("nvidia-smi")
+        self._nv_cache, self._nv_time = None, 0.0
+
+    def _amd(self):
+        cards = hwmons("amdgpu")
+        if self.pci:
+            cards = [h for h in cards if os.path.basename(os.path.realpath(h + "/device")) == self.pci]
+        if not cards:
+            return None
+        # A discrete card reports power1_average and has VRAM; an APU iGPU usually has little or none.
+        def vram(h):
+            return rd(os.path.realpath(h + "/device") + "/mem_info_vram_total")
+        return max(cards, key=vram)
+
+    def read(self):
+        """Return (temp °C, load %, watts, MHz, fan RPM)."""
+        h = self._amd()
+        if h:
+            dev = os.path.realpath(h + "/device")
+            t = temp_by_label(h, [self.label, "edge"]) or 0.0
+            w = rd(h + "/power1_average", 1e6) or rd(h + "/power1_input", 1e6)
+            return t, rd(dev + "/gpu_busy_percent"), w, rd(h + "/freq1_input", 1e6), rd(h + "/fan1_input")
+        if self.nvidia:
+            now = time.monotonic()
+            if self._nv_cache is None or now - self._nv_time >= 1.0:   # nvidia-smi is slow: max 1/s
+                try:
+                    out = subprocess.run(
+                        [self.nvidia, "--query-gpu=temperature.gpu,utilization.gpu,power.draw,clocks.gr,fan.speed",
+                         "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=3).stdout
+                    vals = []
+                    for x in out.splitlines()[0].split(","):
+                        try:
+                            vals.append(float(x))
+                        except ValueError:
+                            vals.append(0.0)
+                    self._nv_cache = (vals[0], vals[1], vals[2], vals[3], 0.0)
+                except (OSError, IndexError, subprocess.SubprocessError):
+                    self._nv_cache = (0.0, 0.0, 0.0, 0.0, 0.0)
+                self._nv_time = now
+            return self._nv_cache
+        return 0.0, 0.0, 0.0, 0.0, 0.0
+
+
+def ram_pct():
+    m = {}
+    with open("/proc/meminfo") as f:
+        for line in f:
+            k, v = line.split(":", 1)
+            m[k] = int(v.split()[0])
+    return 100.0 * (1 - m["MemAvailable"] / m["MemTotal"])
+
+
+# ---------------------------------------------------------------- main loop
+
+class Smoother:
+    """Rolling average + deadband so the panel does not chase millisecond spikes."""
+
+    def __init__(self, n):
+        self.n, self.hist, self.shown = n, [], None
+
+    def update(self, value):
+        self.hist = (self.hist + [value])[-self.n:]
+        avg = sum(self.hist) / len(self.hist)
+        if self.shown is None or abs(avg - self.shown) >= DEADBAND:
+            return round(avg)
+        return self.shown
+
+
+def run(args):
+    cpu, gpu = CpuSensor(), GpuSensor(args.gpu_pci, args.gpu_sensor)
+    n = max(1, int(WINDOW_S / SAMPLE))
+    sm_cpu, sm_gpu = Smoother(n), Smoother(n)
+    fd, pkt, last_change = None, None, 0.0
+    while True:
+        try:
+            if fd is None:
+                dev = args.device or find_hidraw()
+                if not dev:
+                    time.sleep(5)
+                    continue
+                fd = os.open(dev, os.O_WRONLY)
+                print("heatsync-display %s: writing to %s, showing %s" % (__version__, dev, args.show), flush=True)
+            cpu_load = cpu.load()
+            g_t, g_load, g_w, g_mhz, g_fan = gpu.read()
+            want = (sm_cpu.update(cpu.temp()), sm_gpu.update(g_t))
+            now = time.monotonic()
+            if pkt is None or (want != (sm_cpu.shown, sm_gpu.shown) and now - last_change >= MIN_GAP):
+                sm_cpu.shown, sm_gpu.shown = want
+                slot = want[1] if args.show == "gpu" else want[0]
+                if args.fahrenheit:
+                    slot = slot * 9 / 5 + 32
+                pkt = frame(slot, cpu_load, cpu.mhz(), want[1], g_load, g_w, g_mhz, g_fan, ram_pct())
+                last_change = now
+                if args.verbose:
+                    print("cpu %d°C gpu %d°C -> screen %d" % (want[0], want[1], slot), flush=True)
+            os.write(fd, pkt)
+        except OSError as e:
+            print("device error: %s - reconnecting" % e, file=sys.stderr, flush=True)
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            fd = None
+            time.sleep(3)
+            continue
+        time.sleep(SAMPLE)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description="Live temperature on the Gamepower Heatsync V2 GPU holder screen.")
+    p.add_argument("--show", choices=("gpu", "cpu"), default=os.environ.get("HEATSYNC_SHOW", "gpu"),
+                   help="which temperature the screen shows (default: gpu; env HEATSYNC_SHOW)")
+    p.add_argument("--gpu-pci", default=os.environ.get("HEATSYNC_GPU_PCI"),
+                   help="PCI address of the AMD GPU to read, e.g. 0000:03:00.0 (default: the card with the most VRAM)")
+    p.add_argument("--gpu-sensor", default=os.environ.get("HEATSYNC_GPU_SENSOR", "edge"),
+                   help="amdgpu sensor label: edge (default), junction (hotspot) or mem")
+    p.add_argument("--fahrenheit", action="store_true", help="show °F instead of °C")
+    p.add_argument("--device", help="hidraw node to use instead of auto-detecting 5131:2007")
+    p.add_argument("--list", action="store_true", help="print detected device and sensor readings, then exit")
+    p.add_argument("-v", "--verbose", action="store_true", help="log every value change")
+    p.add_argument("--version", action="version", version=__version__)
+    args = p.parse_args(argv)
+    if args.list:
+        cpu, gpu = CpuSensor(), GpuSensor(args.gpu_pci, args.gpu_sensor)
+        print("device:", args.device or find_hidraw() or "not found (is the 9-pin USB cable connected?)")
+        print("cpu temp: %.1f °C" % cpu.temp())
+        print("gpu temp/load/W/MHz/fan:", gpu.read())
+        return 0
+    try:
+        run(args)
+    except KeyboardInterrupt:
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,12 @@
+[Unit]
+Description=Gamepower Heatsync V2 GPU holder screen: live temperature
+
+[Service]
+# Options: --show gpu|cpu, --gpu-sensor edge|junction|mem, --gpu-pci 0000:03:00.0, --fahrenheit
+ExecStart=%h/.local/bin/heatsync-display --show gpu
+Restart=always
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=default.target
